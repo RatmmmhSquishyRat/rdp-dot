@@ -1,0 +1,35 @@
+# Local builds and development tools
+/build/
+/out/
+.vs/
+.vscode/
+*.exe
+*.dll
+*.obj
+*.pdb
+*.ilk
+*.res
+*.lib
+*.exp
+*.nativecodeanalysis.xml
+*.zip
+*.dmp
+*.log
+*.user
+*.suo
+
+# Local settings, connection profiles and credentials
+*.ini
+*.rdp
+*.rdg
+*.lnk
+*.previous
+*.new
+*.key
+*.pfx
+*.p12
+*.pem
+.env
+.env.*
+Thumbs.db
+[Dd]esktop.ini
