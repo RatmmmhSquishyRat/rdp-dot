@@ -12,9 +12,11 @@ A tiny floating button that replaces the top connection bar in Windows Remote De
 
 **Quick start** — Run `RdpDot.exe` on your local PC and open the built-in Windows Remote Desktop client (`mstsc.exe`) full screen on one monitor. The dot shows the client's connection rating. Hover for **Minimize**, **Restore Down** and the last smoothed TCP round-trip time. A dash means unavailable. Drag to move the dot. Right-click it to exit and restore the connection bar. If the program was forcibly closed, run `RdpDot.exe --stop` to recover the bar.
 
+When you minimize a full-screen session or switch to another app, both the dot and the native connection bar stay hidden. The dot returns when you switch back to full screen.
+
 ## 使用
 
-在本地电脑启动 `RdpDot.exe`，然后让 Windows 自带的远程桌面连接（`mstsc.exe`）在一台显示器上全屏显示。按钮只出现在前台的全屏会话中。切走或退出全屏时，原生连接栏恢复原有行为。
+在本地电脑启动 `RdpDot.exe`，然后让 Windows 自带的远程桌面连接（`mstsc.exe`）在一台显示器上全屏显示。切到其他应用或最小化时，圆点和原生连接栏都会隐藏，回到全屏会话后圆点重新出现。切回窗口模式或退出插件后，原生连接栏恢复原有行为。
 
 - **看信号格**。亮起的格数与远程桌面原生连接栏一致。三、四格为绿色，两格为琥珀色，一格为红色。短横线表示暂时没有可用的评级。
 - **悬停**约 150 毫秒展开。左按钮最小化，右按钮切回窗口。外侧的 `TCP 42 ms` 是延迟示例，点击读数不会执行操作。移开鼠标后自动收起。

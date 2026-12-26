@@ -36,6 +36,7 @@ struct Overlay {
     HWND failedShell{};
     DWORD failedPid{};
     ULONGLONG retryAfter = 0;
+    ULONGLONG inspectAfter = 0;
     ULONGLONG sampleAfter = 0;
     ULONGLONG closeAfter = 0;
     ULONGLONG actionDeadline = 0;
@@ -107,7 +108,8 @@ struct Overlay {
 
     void detach() {
         if (!target.bar) return;
-        restoring = !target.unmask();
+        restoring = !target.leaveOverlay();
+        inspectAfter = 0;
         if (!restoring) target = {};
         resetPress();
         rightPressed = false;
@@ -153,7 +155,16 @@ struct Overlay {
         return changed;
     }
 
-    void check() {
+    void check(bool foregroundChanged = false) {
+        checkForeground();
+        const auto now = GetTickCount64();
+        if (foregroundChanged || now >= inspectAfter) {
+            client::syncBackground(target.bar);
+            inspectAfter = now + 1000;
+        }
+    }
+
+    void checkForeground() {
         RECT bounds{};
         HWND fg = GetForegroundWindow();
         if (target.bar && (restoring || !target.active(bounds))) detach();
@@ -366,7 +377,10 @@ LRESULT CALLBACK route(HWND w, UINT message, WPARAM wp, LPARAM lp) {
     case WM_CLOSE: DestroyWindow(w); return 0;
     case WM_DESTROY: edge.detach(); PostQuitMessage(0); return 0;
     case WM_ENDSESSION:
-        if (wp) edge.detach();
+        if (wp) {
+            DestroyWindow(w);
+            client::recoverAll();
+        }
         return 0;
     case WM_TIMER:
         if (wp == pressTick) edge.trackPress();
@@ -377,7 +391,7 @@ LRESULT CALLBACK route(HWND w, UINT message, WPARAM wp, LPARAM lp) {
         if (!wp || reinterpret_cast<HWND>(wp) != edge.failedShell) edge.failedShell = nullptr;
         if (wp && edge.target.bar && reinterpret_cast<HWND>(wp) != edge.target.shell)
             edge.detach();
-        edge.check();
+        edge.check(true);
         return 0;
     }
     return DefWindowProcW(w, message, wp, lp);

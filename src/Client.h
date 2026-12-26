@@ -90,7 +90,11 @@ inline bool mask(HWND bar) {
     if (kind == NULLREGION) return GetPropW(bar, marker) != nullptr;
     // Never replace an existing nonempty custom region. GetWindowRgn reports
     // ERROR for the ordinary unshaped window used by this version of mstsc.
-    if (kind != ERROR) return false;
+    if (kind != ERROR) {
+        // Another component replaced our empty region. Relinquish the tag too.
+        if (GetPropW(bar, marker)) RemovePropW(bar, marker);
+        return false;
+    }
     if (!SetPropW(bar, marker, reinterpret_cast<HANDLE>(1))) return false;
     HRGN empty = CreateRectRgn(0, 0, 0, 0);
     if (!empty || !SetWindowRgn(bar, empty, TRUE)) {
@@ -132,13 +136,23 @@ struct Toolbar {
 
 // The 26100 client puts Minimize, Restore, Close in slots 0, 1, 2. Never
 // forward arbitrary command IDs or address the remote input canvas.
-inline bool controls(HWND bar) {
+enum class ControlCheck { actions, layoutOnly };
+inline bool controls(HWND bar, ControlCheck check = ControlCheck::actions) {
     for (HWND t = nullptr; (t = FindWindowExW(bar, t, TOOLBARCLASSNAMEW, nullptr)) != nullptr; ) {
         if (pid(t) != pid(bar)) continue;
-        const Toolbar buttons{t, 80};
-        if (buttons.layout({0, 1, 2}) && buttons.enabled(0) && buttons.enabled(1)) return true;
+        const Toolbar buttons{t, check == ControlCheck::layoutOnly ? 15u : 80u};
+        if (buttons.layout({0, 1, 2}) &&
+            (check == ControlCheck::layoutOnly || (buttons.enabled(0) && buttons.enabled(1)))) return true;
     }
     return false;
+}
+
+// A minimized mstsc shell can leave its independent, topmost connection bar
+// visible. The foreground window can change before or after minimization.
+inline bool backgroundBar(HWND shell, HWND bar, HWND foreground, bool fullScreen) {
+    if (IsIconic(shell)) return !(GetWindowLongW(shell, GWL_STYLE) & WS_CAPTION);
+    return fullScreen && foreground != shell && foreground != bar &&
+           (!foreground || !IsChild(bar, foreground));
 }
 
 // The separate status toolbar in mstscax 26100 uses image 3 for unrated
@@ -166,10 +180,33 @@ struct Target {
         return shell && shell == GetForegroundWindow() && valid() && fullscreen(shell, screen);
     }
 
+    bool background() const {
+        RECT bounds{};
+        return valid() && backgroundBar(shell, bar, GetForegroundWindow(), fullscreen(shell, bounds));
+    }
+
     bool unmask() const {
         // Never operate on a recycled handle. If the owner is being torn down,
         // restore only the tagged bar of the original client.
         return !bar || pid(bar) != id || !isClass(bar, L"BBarWindowClass") || release(bar);
+    }
+
+    // Do not briefly expose an existing mask between detaching the dot and
+    // inspecting the other sessions. The bar may still be topmost.
+    bool leaveOverlay() const {
+        return background() || unmask();
+    }
+
+    void syncInactive() const {
+        if (!background()) {
+            unmask();
+            return;
+        }
+        // Minimized buttons may be disabled. Only verify the layout here,
+        // then recheck ownership and focus after the cross-process query.
+        if (!GetPropW(bar, marker) &&
+            (!controls(bar, ControlCheck::layoutOnly) || !background())) return;
+        mask(bar);
     }
 
     bool syncBar(bool reachable) const {
@@ -209,4 +246,18 @@ struct Target {
         return true;
     }
 };
+
+// Include sessions that were already minimized at startup, and bars recreated
+// by mstsc while in the background. The active dot owns its own fallback logic.
+inline BOOL CALLBACK inspectBar(HWND bar, LPARAM activeBar) {
+    if (bar == reinterpret_cast<HWND>(activeBar) || !isClass(bar, L"BBarWindowClass")) return TRUE;
+    const Target candidate{GetWindow(bar, GW_OWNER), bar, pid(bar)};
+    if (!candidate.valid() || !inbox(candidate.id)) return TRUE;
+    candidate.syncInactive();
+    return TRUE;
+}
+
+inline void syncBackground(HWND activeBar) {
+    EnumWindows(inspectBar, reinterpret_cast<LPARAM>(activeBar));
+}
 } // namespace client

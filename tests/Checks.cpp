@@ -118,6 +118,86 @@ void latency() {
 }
 
 // Exercise only private hidden windows. The tests never enumerate real RDP sessions.
+HWND addControls(HWND w) {
+    HWND t = CreateWindowExW(0, TOOLBARCLASSNAMEW, nullptr, WS_CHILD, 0, 0, 0, 0,
+                             w, nullptr, GetModuleHandleW(nullptr), nullptr);
+    assert(t && !client::controls(w));
+    SendMessageW(t, TB_BUTTONSTRUCTSIZE, sizeof(TBBUTTON), 0);
+    TBBUTTON buttons[3]{};
+    for (int i = 0; i < 3; ++i) {
+        buttons[i].idCommand = i;
+        buttons[i].fsState = TBSTATE_ENABLED;
+    }
+    assert(SendMessageW(t, TB_ADDBUTTONS, ARRAYSIZE(buttons), reinterpret_cast<LPARAM>(buttons)));
+    assert(client::controls(w));
+    return t;
+}
+
+void backgroundSessions() {
+    const auto instance = GetModuleHandleW(nullptr);
+    constexpr auto shellClass = L"TscShellContainerClass";
+    constexpr auto barClass = L"BBarWindowClass";
+    for (const auto name : {shellClass, barClass}) {
+        WNDCLASSW wc{};
+        wc.hInstance = instance;
+        wc.lpszClassName = name;
+        wc.lpfnWndProc = DefWindowProcW;
+        assert(RegisterClassW(&wc));
+    }
+    auto session = [=](DWORD style) {
+        HWND shell = CreateWindowExW(WS_EX_NOACTIVATE, shellClass, L"", WS_POPUP | style,
+                                     0, 0, 800, 600, nullptr, nullptr, instance, nullptr);
+        HWND bar = CreateWindowExW(WS_EX_NOACTIVATE, barClass, L"", WS_POPUP,
+                                   0, 0, 200, 60, shell, nullptr, instance, nullptr);
+        client::Target t{shell, bar, GetCurrentProcessId()};
+        assert(t.valid() && !IsWindowVisible(shell) && !IsWindowVisible(bar));
+        return t;
+    };
+    auto masked = [](HWND bar) {
+        int kind{};
+        assert(client::region(bar, kind));
+        return kind == NULLREGION && GetPropW(bar, client::marker);
+    };
+    const auto first = session(WS_MINIMIZE);
+    const auto second = session(WS_MINIMIZE);
+    const auto normal = session(0);
+    HWND child = addControls(normal.bar);
+    // Focus can leave before minimization. Keyboard access to the bar wins.
+    assert(client::backgroundBar(normal.shell, normal.bar, first.shell, true));
+    for (HWND fg : {normal.shell, normal.bar, child})
+        assert(!client::backgroundBar(normal.shell, normal.bar, fg, true));
+    assert(!client::backgroundBar(normal.shell, normal.bar, first.shell, false));
+    assert(client::backgroundBar(first.shell, first.bar, first.shell, false));
+    first.syncInactive();
+    assert(!masked(first.bar)); // no recognized toolbar yet
+    HWND disabled = addControls(first.bar);
+    SendMessageW(disabled, TB_ENABLEBUTTON, 0, FALSE);
+    assert(!client::controls(first.bar));
+    addControls(second.bar);
+    first.syncInactive(); // already minimized on startup
+    assert(masked(first.bar));
+    assert(first.leaveOverlay() && masked(first.bar));
+    second.syncInactive();
+    assert(masked(second.bar) && masked(first.bar));
+    assert(SetWindowRgn(first.bar, nullptr, FALSE));
+    first.syncInactive(); // client reset the region
+    assert(masked(first.bar));
+    assert(client::mask(normal.bar) && normal.leaveOverlay() && !masked(normal.bar));
+    assert(first.unmask() && !masked(first.bar) && masked(second.bar));
+    assert(second.unmask() && !masked(second.bar));
+    first.syncInactive();
+    assert(masked(first.bar));
+    assert(SetWindowRgn(first.bar, CreateRectRgn(1, 1, 20, 20), FALSE));
+    first.syncInactive();
+    int kind{};
+    assert(!GetPropW(first.bar, client::marker) && client::region(first.bar, kind) && kind == SIMPLEREGION);
+    assert(SetWindowRgn(first.bar, CreateRectRgn(0, 0, 0, 0), FALSE));
+    assert(first.unmask() && client::region(first.bar, kind) && kind == NULLREGION);
+    for (const auto& target : {first, second, normal}) assert(DestroyWindow(target.shell));
+    assert(UnregisterClassW(barClass, instance) && UnregisterClassW(shellClass, instance));
+    std::puts("Passed focus changes, minimized startup, independent bars and restoration.");
+}
+
 void nativeWindows() {
     HINSTANCE instance = GetModuleHandleW(nullptr);
     HWND w = CreateWindowExW(0, L"Static", L"", WS_POPUP, 0, 0, 200, 60,
@@ -139,17 +219,7 @@ void nativeWindows() {
 
     INITCOMMONCONTROLSEX init{sizeof(init), ICC_BAR_CLASSES};
     assert(InitCommonControlsEx(&init));
-    HWND t = CreateWindowExW(0, TOOLBARCLASSNAMEW, nullptr, WS_CHILD, 0, 0, 0, 0,
-                             w, nullptr, instance, nullptr);
-    assert(t && !client::controls(w));
-    SendMessageW(t, TB_BUTTONSTRUCTSIZE, sizeof(TBBUTTON), 0);
-    TBBUTTON buttons[3]{};
-    for (int i = 0; i < 3; ++i) {
-        buttons[i].idCommand = i;
-        buttons[i].fsState = TBSTATE_ENABLED;
-    }
-    assert(SendMessageW(t, TB_ADDBUTTONS, ARRAYSIZE(buttons), reinterpret_cast<LPARAM>(buttons)));
-    assert(client::controls(w));
+    HWND t = addControls(w);
     SendMessageW(t, TB_ENABLEBUTTON, 1, FALSE);
     assert(!client::controls(w));
     SendMessageW(t, TB_ENABLEBUTTON, 1, TRUE);
@@ -196,6 +266,7 @@ int main() {
     geometry();
     latency();
     nativeWindows();
+    backgroundSessions();
     Gdiplus::GdiplusShutdown(token);
     return 0;
 }
