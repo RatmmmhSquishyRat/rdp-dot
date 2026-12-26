@@ -43,6 +43,10 @@ struct Placement {
     void orient(RECT screen, Shape& s) const {
         const POINT p = center(screen, s);
         s.right = p.x - screen.left > screen.right - p.x;
+        Shape expanded = s;
+        expanded.open = expanded.details = true;
+        const LONG space = s.right ? p.x - screen.left : screen.right - p.x;
+        s.details = expanded.width() - expanded.radius() <= space;
     }
 
     void move(POINT cursor, POINT offset, RECT screen, const Shape& s) {

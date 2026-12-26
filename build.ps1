@@ -21,7 +21,7 @@ function Invoke-RdpDotCompiler {
     param([string] $Name, [string] $Source, [string] $Subsystem = 'CONSOLE', [string[]] $Extra = @())
     $flags = '/nologo','/std:c++17','/MT','/O2','/utf-8','/EHsc','/W4','/WX','/permissive-','/guard:cf','/DUNICODE','/D_UNICODE'
     if ($Analyze) { $flags += '/analyze','/analyze:external-','/external:anglebrackets','/external:W0' }
-    $libs = 'user32.lib','gdi32.lib','gdiplus.lib','comctl32.lib','advapi32.lib','shell32.lib'
+    $libs = 'user32.lib','gdi32.lib','gdiplus.lib','comctl32.lib','advapi32.lib','shell32.lib','iphlpapi.lib'
     & cl.exe @flags "/Fe:$Name.exe" (Join-Path $PSScriptRoot $Source) @Extra /link "/SUBSYSTEM:$Subsystem" /DYNAMICBASE /HIGHENTROPYVA /NXCOMPAT /GUARD:CF @libs
     if ($LASTEXITCODE -ne 0) { throw "Failed to compile $Name." }
 }

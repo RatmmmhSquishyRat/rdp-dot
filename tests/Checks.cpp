@@ -7,9 +7,11 @@
 #include <objidl.h>
 #include <cassert>
 #include <cstdio>
+#include <utility>
 #include <vector>
 #include "../src/Client.h"
 #include "../src/Placement.h"
+#include "../src/TcpRtt.h"
 
 namespace {
 void geometry() {
@@ -32,12 +34,25 @@ void geometry() {
                     if (open) {
                         assert(s.hit(s.button(Part::minimize)) == Part::minimize);
                         assert(s.hit(s.button(Part::window)) == Part::window);
+                        const int labelX = s.right ? s.infoWidth()/2 : s.width() - s.infoWidth()/2;
+                        assert(s.hit({labelX, s.height()/2}) == Part::info);
+                        const int gap = s.right ? s.width() - 2 * s.radius() - 1 : 2 * s.radius();
+                        assert(s.hit({gap, s.height()/2}) == Part::outside);
+                        Shape compact = s;
+                        compact.details = false;
+                        for (Part action : {Part::minimize, Part::window}) {
+                            assert(compact.button(action).x - compact.grip().x ==
+                                   s.button(action).x - s.grip().x);
+                            assert(compact.hit(compact.button(action)) == action);
+                        }
                     }
                     std::vector<BYTE> pixels(4 * s.width() * s.height());
-                    for (bool light : {true, false}) {
+                    for (bool light : {true, false}) for (const Health health : {
+                             Health{0, 0}, Health{1, 999000}, Health{2, 1234567},
+                             Health{3, 750}, Health{4, 42000}}) {
                         const auto palette = Palette::neutral(light);
                         const auto hot = open ? (s.right ? Part::window : Part::minimize) : Part::outside;
-                        assert(paint(pixels.data(), s, hot, light ? hot : Part::outside, palette));
+                        assert(paint(pixels.data(), s, hot, light ? hot : Part::outside, palette, health));
                         for (int y = 0; y < s.height(); ++y) for (int x = 0; x < s.width(); ++x) {
                             const BYTE* argb = &pixels[4 * (y * s.width() + x)];
                             assert((argb[3] != 0) == (s.hit({x, y}) != Part::outside));
@@ -53,7 +68,53 @@ void geometry() {
             }
         }
     }
+    Shape narrow{true, false, 384};
+    Placement{5000, 5000}.orient({0, 0, 800, 600}, narrow);
+    assert(!narrow.details && narrow.width() - narrow.radius() <= 400);
     std::printf("Passed %d layout and hit-test combinations.\n", count);
+}
+
+void latency() {
+    tcp::Connection candidate{42};
+    MIB_TCPROW_OWNER_PID v4{};
+    v4.dwState = MIB_TCP_STATE_ESTAB;
+    v4.dwOwningPid = 17;
+    candidate.consider(v4);
+    v4.dwOwningPid = candidate.pid;
+    v4.dwState = MIB_TCP_STATE_TIME_WAIT;
+    candidate.consider(v4);
+    assert(candidate.matches == 0 && !candidate.sampleUs());
+    v4.dwState = MIB_TCP_STATE_ESTAB;
+    candidate.consider(v4);
+    assert(candidate.matches == 1 && candidate.v4.dwState == MIB_TCP_STATE_ESTAB);
+    MIB_TCP6ROW_OWNER_PID v6{};
+    v6.dwState = MIB_TCP_STATE_ESTAB;
+    v6.dwOwningPid = candidate.pid;
+    v6.dwRemoteScopeId = 7;
+    v6.ucRemoteAddr[15] = 1;
+    candidate.consider(v6);
+    assert(candidate.matches == 2 && !candidate.sampleUs());
+    tcp::Connection single{42};
+    single.consider(v6);
+    assert(single.matches == 1 && single.v6.State == MIB_TCP_STATE_ESTAB &&
+           single.v6.dwRemoteScopeId == 7 && single.v6.RemoteAddr.u.Byte[15] == 1);
+    single.consider(v6);
+    assert(!single.sampleUs());
+    TCP_ESTATS_FINE_RTT_RW_v0 rw{TRUE};
+    TCP_ESTATS_FINE_RTT_ROD_v0 data{1000, 61000, 29000, 42500};
+    assert(tcp::fineRttUs(NO_ERROR, rw, data) == 42500);
+    assert(!tcp::fineRttUs(ERROR_ACCESS_DENIED, rw, data));
+    assert(!tcp::fineRttUs(NO_ERROR, {}, data));
+    data.SumRtt = 99000;
+    assert(!tcp::fineRttUs(NO_ERROR, rw, data));
+    wchar_t text[24]{};
+    for (const auto& [us, expected] : {std::pair{0u, L"TCP —"}, {750u, L"TCP <1 ms"},
+         {42500u, L"TCP 43 ms"}, {999499u, L"TCP 999 ms"}, {999500u, L"TCP 1.0 s"},
+         {1234567u, L"TCP 1.2 s"}, {41000000u, L"TCP 41 s"}}) {
+        Health{4, us}.label(text);
+        assert(!wcscmp(text, expected));
+    }
+    std::puts("Passed TCP selection, unavailable data and latency formatting checks.");
 }
 
 // Exercise only private hidden windows. The tests never enumerate real RDP sessions.
@@ -97,8 +158,34 @@ void nativeWindows() {
     client::Target invalid{w, t, GetCurrentProcessId()};
     assert(!invalid.valid() && !invalid.dispatch(client::Action::restore));
     assert(!invalid.dispatch(client::Action::minimize));
+    assert(!client::quality(w));
+    HWND status = CreateWindowExW(0, TOOLBARCLASSNAMEW, nullptr, WS_CHILD, 0, 0, 0, 0,
+                                 w, nullptr, instance, nullptr);
+    assert(status);
+    SendMessageW(status, TB_BUTTONSTRUCTSIZE, sizeof(TBBUTTON), 0);
+    TBBUTTON icons[5]{};
+    const int ids[] = {4, 5, 6, 3, 7};
+    for (int i = 0; i < 5; ++i) {
+        icons[i].idCommand = ids[i];
+        icons[i].fsState = TBSTATE_ENABLED;
+    }
+    for (int image = 3; image <= 8; ++image) {
+        icons[2].iBitmap = image;
+        assert(SendMessageW(status, TB_ADDBUTTONS, ARRAYSIZE(icons), reinterpret_cast<LPARAM>(icons)));
+        assert(client::quality(w) == (image < 8 ? unsigned(image - 3) : 0));
+        SendMessageW(status, TB_HIDEBUTTON, 6, TRUE);
+        assert(!client::quality(w));
+        SendMessageW(status, TB_HIDEBUTTON, 6, FALSE);
+        SendMessageW(status, TB_ENABLEBUTTON, 6, FALSE);
+        assert(!client::quality(w));
+        for (int i = 0; i < 5; ++i) assert(SendMessageW(status, TB_DELETEBUTTON, 0, 0));
+    }
+    icons[2].iBitmap = 7;
+    std::swap(icons[0], icons[1]);
+    assert(SendMessageW(status, TB_ADDBUTTONS, ARRAYSIZE(icons), reinterpret_cast<LPARAM>(icons)));
+    assert(!client::quality(w));
     DestroyWindow(w);
-    std::puts("Passed restoration, foreign regions, toolbar state and target checks.");
+    std::puts("Passed restoration, foreign regions, toolbar state, quality and target checks.");
 }
 } // namespace
 
@@ -107,6 +194,7 @@ int main() {
     ULONG_PTR token{};
     if (Gdiplus::GdiplusStartup(&token, &input, nullptr) != Gdiplus::Ok) return 1;
     geometry();
+    latency();
     nativeWindows();
     Gdiplus::GdiplusShutdown(token);
     return 0;

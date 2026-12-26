@@ -3,8 +3,22 @@
 #include <gdiplus.h>
 #include <algorithm>
 #include <cmath>
+#include <cwchar>
 
-enum class Part { outside, grip, minimize, window };
+enum class Part { outside, grip, info, minimize, window };
+
+struct Health {
+    unsigned bars{}; // Zero means the native client has no usable rating.
+    ULONG tcpUs{};
+
+    void label(wchar_t (&text)[24]) const {
+        if (!tcpUs) wcscpy_s(text, L"TCP —");
+        else if (tcpUs < 1000) wcscpy_s(text, L"TCP <1 ms");
+        else if (tcpUs < 999500) swprintf_s(text, L"TCP %lu ms", (tcpUs + 500) / 1000);
+        else if (tcpUs < 10000000) swprintf_s(text, L"TCP %.1f s", tcpUs / 1000000.);
+        else swprintf_s(text, L"TCP %.0f s", tcpUs / 1000000.);
+    }
+};
 
 struct Capsule {
     int x, y, halfWidth, radius;
@@ -21,12 +35,14 @@ struct Shape {
     bool open = false;
     bool right = false; // The dot is on the right when the controls open left.
     UINT dpi = 96;
+    bool details = true;
 
     int px(int dip) const { return MulDiv(dip, static_cast<int>(dpi), 96); }
     int radius() const { return std::max(10, px(9)); }
     int panelRadius() const { return std::max(radius(), px(11)); }
     int slot() const { return px(24); }
-    int width() const { return 2 * radius() + (open ? px(3) + 2 * slot() : 0); }
+    int infoWidth() const { return details ? 2 * px(36) : 0; }
+    int width() const { return 2 * radius() + (open ? px(3) + 2 * slot() + infoWidth() : 0); }
     int height() const { return 2 * (open ? panelRadius() : radius()); }
 
     POINT grip() const {
@@ -34,28 +50,36 @@ struct Shape {
     }
     Capsule ball() const { return {grip().x, grip().y, radius(), radius()}; }
     Capsule panel() const {
-        return {right ? slot() : width() - slot(), height() / 2, slot(), panelRadius()};
+        const int half = slot() + infoWidth() / 2;
+        return {right ? half : width() - half, height() / 2, half, panelRadius()};
     }
+    // Keep the original controls next to the dot, even as the reading changes.
+    int divider() const { return right ? infoWidth() : width() - infoWidth(); }
+    int buttonsX() const { return divider() + (right ? slot() : -slot()); }
     POINT button(Part item) const {
-        const auto p = panel();
-        return {p.x - slot() / 2 + (item == Part::window ? slot() : 0), p.y};
+        return {buttonsX() - slot() / 2 + (item == Part::window ? slot() : 0), height() / 2};
     }
     Part hit(POINT pt) const {
         if (ball().inset(pt) > -.5f) return Part::grip;
         if (!open || panel().inset(pt) <= -.5f) return Part::outside;
-        return pt.x < panel().x ? Part::minimize : Part::window;
+        if (right ? pt.x < divider() : pt.x >= divider()) return Part::info;
+        return pt.x < buttonsX() ? Part::minimize : Part::window;
     }
 };
 
 struct Palette {
     Gdiplus::Color face, ink, border, hover, down;
+    Gdiplus::Color good, fair, weak;
+    bool contrast = false;
 
     static Palette neutral(bool light) {
         using Gdiplus::Color;
         if (light) return {Color(249,249,249), Color(38,38,38), Color(176,176,176),
-                           Color(234,234,234), Color(218,218,218)};
+                           Color(234,234,234), Color(218,218,218),
+                           Color(12,119,81), Color(162,91,0), Color(190,51,49)};
         return {Color(42,42,42), Color(248,248,248), Color(99,99,99),
-                Color(61,61,61), Color(77,77,77)};
+                Color(61,61,61), Color(77,77,77),
+                Color(111,216,164), Color(255,197,100), Color(255,141,137)};
     }
 
     static Palette system() {
@@ -66,7 +90,7 @@ struct Palette {
             Gdiplus::Color bg, fg;
             bg.SetFromCOLORREF(GetSysColor(COLOR_WINDOW));
             fg.SetFromCOLORREF(GetSysColor(COLOR_WINDOWTEXT));
-            return {bg, fg, fg, bg, bg};
+            return {bg, fg, fg, bg, bg, fg, fg, fg, true};
         }
         DWORD light = 1, bytes = sizeof(light);
         auto result = RegGetValueW(HKEY_CURRENT_USER,
@@ -98,7 +122,52 @@ inline void surface(BYTE* pixels, int stride, Capsule c, Gdiplus::Color fill,
     }
 }
 
-inline bool paint(BYTE* pixels, const Shape& s, Part hot, Part held, const Palette& colors) {
+inline void signalBars(Gdiplus::Graphics& g, const Shape& s, const Palette& colors, unsigned bars) {
+    using namespace Gdiplus;
+    const auto center = s.grip();
+    const REAL r = static_cast<REAL>(s.radius());
+    const REAL weight = std::round(.18f * r);
+    Pen bar(colors.ink, weight);
+    bar.SetStartCap(LineCapRound);
+    bar.SetEndCap(LineCapRound);
+    if (!bars) {
+        g.DrawLine(&bar, center.x - .32f * r, REAL(center.y), center.x + .32f * r, REAL(center.y));
+        return;
+    }
+    const auto active = bars >= 3 ? colors.good : bars == 2 ? colors.fair : colors.weak;
+    const REAL step = std::round(.32f * r);
+    const REAL x0 = std::floor(center.x - 1.5f * step - weight / 2.f) + weight / 2.f;
+    const REAL bottom = center.y + std::round(.43f * r) - weight / 2.f;
+    for (unsigned i = 0; i < 4; ++i) {
+        if (i >= bars && colors.contrast) break;
+        bar.SetColor(i < bars ? active : colors.border);
+        const REAL x = x0 + step * i;
+        const REAL h = std::round(r * (.32f + i * .22f));
+        g.DrawLine(&bar, x, bottom - h + weight, x, bottom);
+    }
+}
+
+inline void reading(Gdiplus::Graphics& g, const Shape& s, const Palette& colors, Health health) {
+    using namespace Gdiplus;
+    const int inset = s.px(5);
+    SolidBrush line(colors.border);
+    g.FillRectangle(&line, s.divider(), inset, std::max(1, s.px(1) / 2), s.height() - 2 * inset);
+
+    wchar_t text[24]{};
+    health.label(text);
+    const Font font(L"Segoe UI", REAL(s.px(11)), FontStyleRegular, UnitPixel);
+    StringFormat format(StringFormat::GenericTypographic());
+    format.SetAlignment(StringAlignmentCenter);
+    format.SetLineAlignment(StringAlignmentCenter);
+    format.SetFormatFlags(StringFormatFlagsNoWrap);
+    const RectF area(REAL(s.right ? 0 : s.divider()), 0.f, REAL(s.infoWidth()), REAL(s.height()));
+    SolidBrush ink(colors.ink);
+    g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
+    g.DrawString(text, -1, &font, area, &format, &ink);
+}
+
+inline bool paint(BYTE* pixels, const Shape& s, Part hot, Part held, const Palette& colors,
+                  Health health) {
     using namespace Gdiplus;
     const bool lit = s.open || hot == Part::grip;
     const auto fill = held == Part::grip ? colors.down : lit ? colors.hover : colors.face;
@@ -111,16 +180,10 @@ inline bool paint(BYTE* pixels, const Shape& s, Part hot, Part held, const Palet
     if (g.GetLastStatus() != Ok) return false;
     g.SetSmoothingMode(SmoothingModeAntiAlias);
     g.SetPixelOffsetMode(PixelOffsetModeHalf);
-    const auto center = s.grip();
-    const REAL r = static_cast<REAL>(s.radius());
-    const REAL dot = std::max(1.1f, r * .107f);
-    SolidBrush ink(colors.ink);
-    for (int i = -1; i <= 1; ++i) {
-        g.FillEllipse(&ink, center.x + i * std::round(.39f * r) - dot, center.y - dot,
-                      2.f * dot, 2.f * dot);
-    }
+    signalBars(g, s, colors, health.bars);
     if (!s.open) return g.GetLastStatus() == Ok;
-
+    if (s.details) reading(g, s, colors, health);
+    const REAL r = static_cast<REAL>(s.radius());
     Pen icon(colors.ink, std::max(1.35f, r * .106f));
     icon.SetLineJoin(LineJoinRound);
     const REAL a = std::max(4.5f, std::round(.43f * r));

@@ -7,19 +7,23 @@
 #include <string_view>
 #include "Client.h"
 #include "Placement.h"
+#include "TcpRtt.h"
 
 namespace {
 constexpr wchar_t windowClass[] = L"RdpDot.Control.v1";
 constexpr UINT refresh = WM_APP + 1;
 constexpr UINT_PTR tick = 1;
 constexpr UINT_PTR pressTick = 2;
-constexpr ULONGLONG graceMs = 360;
+constexpr DWORD hoverMs = 150;
+constexpr ULONGLONG graceMs = 300;
+constexpr ULONGLONG sampleMs = 1000;
 
 struct Overlay {
     HWND hwnd{};
     client::Target target;
     RECT screen{};
     Shape shape;
+    Health health;
     Palette colors = Palette::neutral(true);
     Placement placement;
     Part hot = Part::outside;
@@ -32,6 +36,7 @@ struct Overlay {
     HWND failedShell{};
     DWORD failedPid{};
     ULONGLONG retryAfter = 0;
+    ULONGLONG sampleAfter = 0;
     ULONGLONG closeAfter = 0;
     ULONGLONG actionDeadline = 0;
     wchar_t settings[MAX_PATH]{};
@@ -62,7 +67,7 @@ struct Overlay {
         if (!dc) return false;
         HBITMAP bits = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &data, nullptr, 0);
         bool ok = false;
-        if (bits && data && paint(static_cast<BYTE*>(data), shape, hot, held, colors)) {
+        if (bits && data && paint(static_cast<BYTE*>(data), shape, hot, held, colors, health)) {
             HGDIOBJ previous = SelectObject(dc, bits);
             if (previous && previous != HGDI_ERROR) {
                 POINT src{}, dest = placement.origin(screen, shape);
@@ -77,12 +82,27 @@ struct Overlay {
         return ok;
     }
 
+    void trackPointer() {
+        TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd, hoverMs};
+        if (!shape.open) track.dwFlags |= TME_HOVER;
+        tracked = TrackMouseEvent(&track) != FALSE;
+    }
+
     void resetPress() {
+        // WM_MOUSEHOVER is one-shot. A drag can end on the dot without a new entry.
+        const bool rearm = held == Part::grip && !shape.open && target.bar && !restoring;
         if (dragging && *settings) placement.save(settings);
         KillTimer(hwnd, pressTick);
         held = Part::outside;
         dragging = false;
         if (GetCapture() == hwnd) ReleaseCapture();
+        if (rearm) trackPointer();
+    }
+
+    void collapse() {
+        shape.open = false;
+        health.tcpUs = 0;
+        closeAfter = 0;
     }
 
     void detach() {
@@ -91,11 +111,12 @@ struct Overlay {
         if (!restoring) target = {};
         resetPress();
         rightPressed = false;
-        closeAfter = 0;
+        collapse();
+        health = {};
+        sampleAfter = 0;
         actionDeadline = 0;
         hot = Part::outside;
         tracked = false;
-        shape.open = false;
         ShowWindow(hwnd, SW_HIDE);
     }
 
@@ -123,6 +144,15 @@ struct Overlay {
         return target.syncBar(WindowFromPoint(placement.center(screen, shape)) == hwnd);
     }
 
+    bool sample() {
+        const Health next{client::quality(target.bar),
+                          shape.open && shape.details ? tcp::rttUs(target.id) : 0};
+        sampleAfter = GetTickCount64() + sampleMs;
+        const bool changed = next.bars != health.bars || next.tcpUs != health.tcpUs;
+        health = next;
+        return changed;
+    }
+
     void check() {
         RECT bounds{};
         HWND fg = GetForegroundWindow();
@@ -145,6 +175,7 @@ struct Overlay {
             screen = bounds;
             placement.orient(screen, shape);
             colors = Palette::system();
+            sample();
             if (!shape.dpi || !render() ||
                 !SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
                     SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE) ||
@@ -167,28 +198,44 @@ struct Overlay {
             fallback();
             return;
         }
-        if (shape.open && held == Part::outside && !rightPressed) {
+        if (held != Part::outside || rightPressed || actionDeadline) return;
+        const auto now = GetTickCount64();
+        bool changed = false;
+        if (shape.open) {
             POINT cursor{};
-            RECT rect{};
-            if (GetCursorPos(&cursor) && GetWindowRect(hwnd, &rect) && PtInRect(&rect, cursor)) {
+            // Allow a short crossing of the transparent gap without making it clickable.
+            if (GetCursorPos(&cursor) && WindowFromPoint(cursor) == hwnd) {
                 closeAfter = 0;
             } else if (!closeAfter) {
-                closeAfter = GetTickCount64() + graceMs;
-            } else if (GetTickCount64() >= closeAfter) {
-                shape.open = false;
+                closeAfter = now + graceMs;
+            } else if (now >= closeAfter) {
+                collapse();
                 hot = Part::outside;
-                closeAfter = 0;
-                redraw();
+                changed = true;
             }
         }
+        if (now >= sampleAfter && sample()) changed = true;
+        if (changed) redraw();
+    }
+
+    void hover(POINT pt, WPARAM keys) {
+        tracked = false;
+        RECT bounds{};
+        POINT cursor{};
+        if (shape.open || restoring || actionDeadline || held != Part::outside || rightPressed ||
+            (keys & (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON | MK_XBUTTON1 | MK_XBUTTON2)) ||
+            shape.hit(pt) != Part::grip || !GetCursorPos(&cursor) || WindowFromPoint(cursor) != hwnd ||
+            !target.active(bounds)) return;
+        hot = Part::grip;
+        shape.open = true;
+        closeAfter = 0;
+        sample();
+        redraw();
     }
 
     void mouseMove(POINT pt) {
         if (!target.bar || restoring) return;
-        if (!tracked) {
-            TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd, 0};
-            tracked = TrackMouseEvent(&track) != FALSE;
-        }
+        if (!tracked) trackPointer();
         if (held == Part::grip) {
             POINT p = pt;
             ClientToScreen(hwnd, &p);
@@ -197,7 +244,7 @@ struct Overlay {
             if (dragging) {
                 const POINT old = placement.origin(screen, shape);
                 const bool wasOpen = shape.open;
-                shape.open = false;
+                collapse();
                 placement.move(p, grabOffset, screen, shape);
                 placement.orient(screen, shape);
                 POINT dest = placement.origin(screen, shape);
@@ -210,6 +257,7 @@ struct Overlay {
             }
         }
         Part now = shape.hit(pt);
+        if (now != Part::outside) closeAfter = 0;
         if (now != hot) {
             hot = now;
             redraw();
@@ -220,8 +268,9 @@ struct Overlay {
         RECT bounds{};
         if (actionDeadline) return;
         if (restoring || !target.active(bounds)) { detach(); return; }
-        held = shape.hit(pt);
-        if (held == Part::outside) return;
+        const Part part = shape.hit(pt);
+        if (part == Part::outside || part == Part::info) return;
+        held = part;
         start = pt;
         ClientToScreen(hwnd, &start);
         const POINT center = placement.center(screen, shape);
@@ -249,7 +298,8 @@ struct Overlay {
 
     void click(POINT pt) {
         Part action = held;
-        const bool execute = !dragging && action != Part::outside && action == shape.hit(pt);
+        const bool execute = !dragging && (action == Part::minimize || action == Part::window) &&
+                             action == shape.hit(pt);
         resetPress();
         RECT bounds{};
         if (!target.active(bounds)) { detach(); return; }
@@ -258,14 +308,8 @@ struct Overlay {
             redraw();
             return;
         }
-        if (action == Part::grip) {
-            shape.open = !shape.open;
-            closeAfter = 0;
-            redraw();
-            return;
-        }
         const auto current = target;
-        shape.open = false;
+        collapse();
         hot = Part::outside;
         const auto command = action == Part::minimize ? client::Action::minimize : client::Action::restore;
         if (!render() || !current.dispatch(command)) fallback();
@@ -280,14 +324,17 @@ LRESULT CALLBACK route(HWND w, UINT message, WPARAM wp, LPARAM lp) {
     switch (message) {
     case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
     case WM_SETCURSOR:
-        SetCursor(LoadCursorW(nullptr, edge.dragging ? IDC_SIZEALL : IDC_HAND));
+        SetCursor(LoadCursorW(nullptr, edge.dragging || edge.hot == Part::grip ? IDC_SIZEALL :
+                              edge.hot == Part::info ? IDC_ARROW : IDC_HAND));
         return TRUE;
     case WM_LBUTTONDOWN: edge.rightPressed = false; edge.press(point); return 0;
     case WM_LBUTTONUP: edge.click(point); return 0;
     case WM_MOUSEMOVE: edge.mouseMove(point); return 0;
+    case WM_MOUSEHOVER: edge.hover(point, wp); return 0;
     case WM_MOUSELEAVE:
         edge.tracked = false;
         edge.rightPressed = false;
+        if (edge.shape.open) edge.closeAfter = GetTickCount64() + graceMs;
         if (edge.hot != Part::outside) {
             edge.hot = Part::outside;
             edge.redraw();
@@ -303,12 +350,15 @@ LRESULT CALLBACK route(HWND w, UINT message, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_RBUTTONDOWN: {
         RECT bounds{};
-        edge.rightPressed = edge.target.active(bounds) && edge.shape.hit(point) != Part::outside;
+        const auto part = edge.shape.hit(point);
+        edge.rightPressed = edge.target.active(bounds) && part != Part::outside && part != Part::info;
         return 0;
     }
     case WM_RBUTTONUP: {
         RECT bounds{};
-        const bool quit = edge.rightPressed && edge.shape.hit(point) != Part::outside && edge.target.active(bounds);
+        const auto part = edge.shape.hit(point);
+        const bool quit = edge.rightPressed && part != Part::outside && part != Part::info &&
+                          edge.target.active(bounds);
         edge.rightPressed = false;
         if (quit) DestroyWindow(w);
         return 0;

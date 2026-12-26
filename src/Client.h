@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <commctrl.h>
 #include <cwchar>
+#include <initializer_list>
 
 // The only foreign windows this program modifies belong to the built-in client.
 namespace client {
@@ -103,27 +104,56 @@ inline bool mask(HWND bar) {
     return false;
 }
 
+struct Toolbar {
+    HWND window;
+    UINT timeout;
+
+    bool read(UINT message, WPARAM id, DWORD_PTR& value) const {
+        return SendMessageTimeoutW(window, message, id, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                                   timeout, &value) != 0;
+    }
+
+    bool layout(std::initializer_list<WPARAM> commands) const {
+        DWORD_PTR value{};
+        if (!read(TB_BUTTONCOUNT, 0, value) || value != commands.size()) return false;
+        DWORD_PTR index = 0;
+        for (auto id : commands) {
+            if (!read(TB_COMMANDTOINDEX, id, value) || value != index++) return false;
+        }
+        return true;
+    }
+
+    bool enabled(WPARAM id) const {
+        DWORD_PTR state{};
+        return read(TB_GETSTATE, id, state) &&
+               (state & (TBSTATE_HIDDEN | TBSTATE_ENABLED)) == TBSTATE_ENABLED;
+    }
+};
+
 // The 26100 client puts Minimize, Restore, Close in slots 0, 1, 2. Never
 // forward arbitrary command IDs or address the remote input canvas.
 inline bool controls(HWND bar) {
     for (HWND t = nullptr; (t = FindWindowExW(bar, t, TOOLBARCLASSNAMEW, nullptr)) != nullptr; ) {
         if (pid(t) != pid(bar)) continue;
-        auto read = [t](UINT msg, WPARAM arg, DWORD_PTR expected) {
-            DWORD_PTR value{};
-            return SendMessageTimeoutW(t, msg, arg, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK,
-                                       80, &value) && value == expected;
-        };
-        auto enabled = [t](WPARAM command) {
-            DWORD_PTR state{};
-            return SendMessageTimeoutW(t, TB_GETSTATE, command, 0,
-                                       SMTO_ABORTIFHUNG | SMTO_BLOCK, 80, &state) &&
-                   (state & (TBSTATE_HIDDEN | TBSTATE_ENABLED)) == TBSTATE_ENABLED;
-        };
-        if (read(TB_BUTTONCOUNT, 0, 3) && read(TB_COMMANDTOINDEX, 0, 0) &&
-            read(TB_COMMANDTOINDEX, 1, 1) && read(TB_COMMANDTOINDEX, 2, 2) &&
-            enabled(0) && enabled(1)) return true;
+        const Toolbar buttons{t, 80};
+        if (buttons.layout({0, 1, 2}) && buttons.enabled(0) && buttons.enabled(1)) return true;
     }
     return false;
+}
+
+// The separate status toolbar in mstscax 26100 uses image 3 for unrated
+// and images 4..7 for one through four bars. Do not guess on layout changes.
+inline unsigned quality(HWND bar) {
+    if (!bar) return 0;
+    for (HWND t = nullptr; (t = FindWindowExW(bar, t, TOOLBARCLASSNAMEW, nullptr)) != nullptr; ) {
+        if (pid(t) != pid(bar)) continue;
+        const Toolbar status{t, 15};
+        DWORD_PTR image{};
+        if (status.layout({4, 5, 6, 3, 7}) && status.enabled(6) &&
+            status.read(TB_GETBITMAP, 6, image) && image >= 4 && image <= 7)
+            return static_cast<unsigned>(image - 3);
+    }
+    return 0;
 }
 
 struct Target {
